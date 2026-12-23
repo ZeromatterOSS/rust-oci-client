@@ -99,7 +99,20 @@ impl TokenCache {
         token: RegistryTokenType,
     ) {
         let expiration = match token {
-            RegistryTokenType::Basic(_, _) => u64::MAX,
+            // A Basic credential can be a rotating token rather than a static
+            // password (ECR login tokens minted from ambient AWS identity live
+            // 12h). Caching it forever pins the client to the first password it
+            // saw: once that expires registry-side every pull 401s and the
+            // token cache never re-runs the auth handshake. Expire Basic
+            // entries like claim-less Bearer tokens so the next pull
+            // re-authenticates with the current stored credentials.
+            RegistryTokenType::Basic(_, _) => {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("Time went backwards")
+                    .as_secs()
+                    + self.default_expiration_secs as u64
+            }
             RegistryTokenType::Bearer(ref t) => {
                 match parse_expiration_from_jwt(t.token(), self.default_expiration_secs) {
                     Some(value) => value,
@@ -308,5 +321,61 @@ mod tests {
                 .is_some(),
             "opaque bearer token should be cached"
         );
+    }
+
+    #[tokio::test]
+    async fn basic_token_is_cached_within_the_default_ttl() {
+        let cache = TokenCache::new(3600);
+        let reference: Reference = "123456789012.dkr.ecr.us-west-2.amazonaws.com/team/app:latest"
+            .parse()
+            .unwrap();
+        let token = RegistryTokenType::Basic("AWS".to_string(), "password".to_string());
+
+        cache
+            .insert(&reference, RegistryOperation::Pull, token)
+            .await;
+
+        assert!(
+            cache
+                .get(&reference, RegistryOperation::Pull)
+                .await
+                .is_some(),
+            "a fresh basic token should be served from cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn basic_token_does_not_live_forever() {
+        // ECR-style rotating Basic credentials cached at u64::MAX would be
+        // sent forever, 401ing once they expire registry-side with no
+        // re-auth path. Pin the stored expiration to the default TTL.
+        let cache = TokenCache::new(7);
+        let reference: Reference = "123456789012.dkr.ecr.us-west-2.amazonaws.com/team/app:latest"
+            .parse()
+            .unwrap();
+        let token = RegistryTokenType::Basic("AWS".to_string(), "password".to_string());
+
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        cache
+            .insert(&reference, RegistryOperation::Pull, token)
+            .await;
+        let after = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let stored = cache
+            .tokens
+            .read()
+            .await
+            .values()
+            .next()
+            .expect("one entry")
+            .expiration;
+        assert_ne!(stored, u64::MAX, "basic tokens must not be pinned forever");
+        assert!(stored >= before + 7 && stored <= after + 7);
     }
 }
